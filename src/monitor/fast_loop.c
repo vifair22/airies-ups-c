@@ -111,12 +111,26 @@ static void emit_transitions(fast_loop_t *fl, uint32_t status, uint16_t reason)
 
     char msg[256];
 
-    /* Power events */
-    if (set & UPS_ST_ON_BATTERY) {
-        ups_data_t data;
-        if (ups_read_status(fl->ups, &data) == 0) {
+    /* Power events. Suppress the "On Battery" warning when UPS_ST_TEST is
+     * set in the same transition: a self-test legitimately switches the
+     * UPS to battery for a few seconds, and the slow loop already fires
+     * a dedicated "Self-Test Started" info event for that edge. Without
+     * this guard the user sees a misleading warning for every battery
+     * test. Edge case left unhandled: if mains fails during a self-test
+     * and ON_BATTERY remains set after UPS_ST_TEST clears, there's no
+     * new set-edge on ON_BATTERY so no warning fires — rare enough to
+     * accept; the slow loop's UPS_ST_MAINS_BAD/error reporting still
+     * surfaces it. */
+    if ((set & UPS_ST_ON_BATTERY) && !(status & UPS_ST_TEST)) {
+        /* charge_pct/runtime_sec live in the dynamic register block, not
+         * the status block — ups_read_status leaves them untouched, so
+         * read_dynamic is the correct call here. Zero-init guards against
+         * the read_dynamic battery-disconnect fixup reading uninitialized
+         * bat_system_error. */
+        ups_data_t data = {0};
+        if (ups_read_dynamic(fl->ups, &data) == 0) {
             snprintf(msg, sizeof(msg),
-                     "UPS switched to battery — charge %.0f%%, runtime %um%us",
+                     "UPS switched to battery (charge %.0f%%, runtime %um%us)",
                      data.charge_pct, data.runtime_sec / 60,
                      data.runtime_sec % 60);
         } else {
