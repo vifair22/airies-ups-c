@@ -78,9 +78,16 @@ sbom:bun:frontend:
   # cdxgen does not publish floating major tags (no `v11`); pin to a
   # specific patch and bump deliberately. Latest v11.x at time of writing
   # is v11.11.0.
+  # The image runs as a non-root user. That was fine on
+  # unraid-docker-runner-fs1 (gitlab-runner 18.11), but the job moved to
+  # runner-general (gitlab-runner 19.3.2), whose build dir layout makes the
+  # job script mkdir /builds, which a non-root user cannot do. Run as root
+  # so the job works on either runner.
   image:
     name: ghcr.io/cyclonedx/cdxgen:v11.11.0
     entrypoint: [""]
+    docker:
+      user: root
   tags:
     - docker
   needs: []
