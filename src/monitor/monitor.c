@@ -2,6 +2,7 @@
 #include "monitor/status_snapshot.h"
 #include "monitor/config_snapshot.h"
 #include "monitor/fast_loop.h"
+#include "monitor/power_events.h"
 #include "monitor/xfer_ring.h"   /* XFER_REASON_ACCEPTABLE_INPUT only */
 #include "ups/ups_format.h"
 #include <cutils/log.h>
@@ -38,10 +39,14 @@ struct monitor {
     /* Fast power-vitals loop. Owns ON_BATTERY/OUTPUT_OFF/BYPASS/FAULT/
      * FAULT_STATE/OVERLOAD transition events plus the xfer_ring +
      * xfer_history persistence. NULL when the active driver doesn't
-     * support read_transfer_reason (HID) — in that case, only the slow
-     * loop runs and HE-mode-style annotated events fall back to no
-     * (reason: ...) suffix. */
+     * support read_transfer_reason (HID); the slow loop then runs alone
+     * and annotated events carry no (reason: ...) suffix. */
     fast_loop_t  *fast_loop;
+
+    /* Set when no fast loop is feeding power-state events, so the slow
+     * loop has to. Kept apart from fast_loop because monitor_stop clears
+     * that pointer while the slow thread may still be mid-poll. */
+    volatile int  slow_owns_power;
 
     /* Current state (protected by mutex) */
     pthread_mutex_t mutex;
@@ -371,14 +376,21 @@ static void *monitor_thread(void *arg)
                 log_info("%s", msg);
             }
 
-            /* Power-state bits (ON_BATTERY, OUTPUT_OFF, BYPASS, FAULT,
-             * FAULT_STATE, OVERLOAD) are owned by the fast loop —
-             * see src/monitor/fast_loop.c. Anything in this block
-             * detects only at slow-loop cadence.
+            /* Power-state bits (POWER_EVENT_BITS) are owned by the fast
+             * loop when there is one. Anything else in this block detects
+             * only at slow-loop cadence.
              *
              * prev_status still tracks the full status so the shutdown
              * trigger below has its first-edge guard against ON_BATTERY
-             * even though the fast loop emits the actual event. */
+             * whichever loop emits the actual event. */
+            if (mon->slow_owns_power) {
+                /* The alert engine runs on this same poll and already
+                 * reports these two. */
+                const uint32_t own = ~(uint32_t)(UPS_ST_FAULT | UPS_ST_OVERLOAD);
+                power_events_emit(mon, mon->prev_status & own,
+                                  data.status & own,
+                                  data.transfer_reason, &data);
+            }
 
             /* Mode events (HE only — bypass moved to fast loop) */
             if (set & UPS_ST_HE_MODE)
@@ -548,6 +560,7 @@ int monitor_on_poll(monitor_t *mon, monitor_poll_fn fn, void *userdata)
 int monitor_start(monitor_t *mon)
 {
     mon->running = 1;
+    mon->slow_owns_power = !mon->ups->driver->read_transfer_reason;
     int rc = pthread_create(&mon->thread, NULL, monitor_thread, mon);
     if (rc != 0) {
         mon->running = 0;
@@ -561,6 +574,7 @@ int monitor_start(monitor_t *mon)
      * monitor running. */
     mon->fast_loop = fast_loop_start(mon->ups, mon->db, mon);
     if (!mon->fast_loop && mon->ups->driver->read_transfer_reason) {
+        mon->slow_owns_power = 1;
         log_warn("fast loop failed to start "
                  "(power events fall back to slow-loop detection only)");
     }

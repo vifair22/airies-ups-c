@@ -108,6 +108,7 @@ API_SRCS   = src/api/server.c src/api/auth.c src/api/sse.c \
              src/api/routes/weather.c
 MON_SRCS   = src/monitor/monitor.c \
              src/monitor/fast_loop.c \
+             src/monitor/power_events.c \
              src/monitor/status_snapshot.c \
              src/monitor/config_snapshot.c \
              src/monitor/xfer_ring.c \
@@ -366,6 +367,10 @@ $(eval $(call build_test,test_sse,\
   tests/test_sse.c src/api/sse.c src/api/server.c,\
   $(TEST_FULL_LIBS) -lmicrohttpd,$(TEST_DIR),))
 
+$(eval $(call build_test,test_monitor,\
+  tests/test_monitor.c src/monitor/monitor.c src/monitor/fast_loop.c src/monitor/power_events.c src/monitor/status_snapshot.c src/monitor/config_snapshot.c src/monitor/xfer_ring.c src/ups/ups_format.c,\
+  $(TEST_FULL_LIBS) -lm,$(TEST_DIR),))
+
 # --- Coverage builds (same definitions, --coverage flag) ---
 
 $(eval $(call build_test,test_ups_strings,\
@@ -420,9 +425,13 @@ $(eval $(call build_test,test_sse,\
   tests/test_sse.c src/api/sse.c src/api/server.c,\
   $(TEST_FULL_LIBS) -lmicrohttpd,$(COV_TEST),--coverage))
 
+$(eval $(call build_test,test_monitor,\
+  tests/test_monitor.c src/monitor/monitor.c src/monitor/fast_loop.c src/monitor/power_events.c src/monitor/status_snapshot.c src/monitor/config_snapshot.c src/monitor/xfer_ring.c src/ups/ups_format.c,\
+  $(TEST_FULL_LIBS) -lm,$(COV_TEST),--coverage))
+
 # --- Test names (used by both targets) ---
 
-TEST_NAMES := test_ups_strings test_hid_parser test_alerts test_cli test_auth test_routes_auth test_shutdown test_config_validation test_ups test_status_snapshot test_config_snapshot test_xfer_ring test_sse
+TEST_NAMES := test_ups_strings test_hid_parser test_alerts test_cli test_auth test_routes_auth test_shutdown test_config_validation test_ups test_status_snapshot test_config_snapshot test_xfer_ring test_sse test_monitor
 
 # --- Run targets ---
 
