@@ -245,7 +245,11 @@ Optional. With a configured location and provider:
 
 - The weather poller fetches the forecast on a schedule.
 - If a storm matching the configured criteria is in the window, HE mode is disabled (so the UPS isn't sitting in line-interactive efficiency mode when transfer odds are elevated).
-- HE mode is restored once the window clears.
+- HE mode is restored once conditions have stayed clear for the Clear Hold time (`clear_hold_min`, default 60 minutes, 0 to restore at once). Severe weather returning during the hold restarts it.
+- If NWS cannot be reached, the last decision stands. An active override is never lifted on missing data.
+- An active override is remembered across daemon restarts. The hold starts over after a restart.
+
+If you change the control register or disable weather monitoring while an override is active, set the register back by hand under UPS settings.
 
 Status visible at `/config/weather` (current forecast, last poll, current decision). Override available via `/api/weather/simulate` for testing.
 

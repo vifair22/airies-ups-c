@@ -61,16 +61,18 @@ export default function WeatherConfig() {
         <div className={`rounded-lg border p-4 mb-6 ${
           status.severe
             ? 'bg-status-red border-red-600/30'
+            : status.holding || status.stale
+              ? 'bg-status-yellow border-yellow-600/30'
             : status.enabled
               ? 'bg-status-green border-green-600/30'
               : 'bg-panel border-edge'
         }`}>
           <div className="flex items-center gap-3">
             <span className={`w-3 h-3 rounded-full ${
-              status.severe ? 'bg-red-500' : status.enabled ? 'bg-green-500' : 'bg-faint'
+              status.severe ? 'bg-red-500' : status.holding || status.stale ? 'bg-yellow-500' : status.enabled ? 'bg-green-500' : 'bg-faint'
             }`} />
             <span className="text-sm font-medium">
-              {status.severe ? 'Severe Weather Active' : status.enabled ? 'Monitoring — All Clear' : 'Disabled'}
+              {status.severe ? 'Severe Weather Active' : status.holding ? 'Weather Clear, Override Held' : status.stale ? 'Weather Data Unavailable' : status.enabled ? 'All Clear' : 'Disabled'}
             </span>
             {status.severe && status.simulated && (
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-status-yellow text-yellow-600">SIMULATED</span>
@@ -78,6 +80,9 @@ export default function WeatherConfig() {
           </div>
           {status.severe && status.reasons && (
             <p className="text-sm text-red-600 mt-2">{status.reasons}</p>
+          )}
+          {status.stale && (status.severe || status.holding) && (
+            <p className="text-sm text-yellow-600 mt-2">The National Weather Service cannot be reached. The override stays in place until it responds.</p>
           )}
         </div>
       )}
@@ -241,6 +246,13 @@ export default function WeatherConfig() {
               </div>
               <Field label="Poll Interval (seconds)" value={String(form.poll_interval)} type="number"
                 onChange={(v) => setForm({ ...form, poll_interval: parseInt(v) || 300 })} />
+              <div>
+                <Field label="Clear Hold (minutes)" value={String(form.clear_hold_min)} type="number"
+                  onChange={(v) => setForm({ ...form, clear_hold_min: Math.min(1440, Math.max(0, parseInt(v) || 0)) })} />
+                <p className="text-[10px] text-faint mt-1">
+                  Enter how long the weather must stay clear before the override is lifted.
+                </p>
+              </div>
             </div>
 
             <div>

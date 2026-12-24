@@ -35,7 +35,7 @@ static api_response_t handle_weather_config_get(const api_request_t *req, void *
     int rc = db_execute(ctx->db,
         "SELECT enabled, latitude, longitude, alert_zones, alert_types, "
         "wind_speed_mph, severe_keywords, poll_interval, "
-        "control_register, severe_raw_value, normal_raw_value "
+        "control_register, severe_raw_value, normal_raw_value, clear_hold_min "
         "FROM weather_config WHERE id = 1",
         NULL, &result);
 
@@ -56,6 +56,7 @@ static api_response_t handle_weather_config_get(const api_request_t *req, void *
     ADD_OR_FAIL(json_resp_add_i32 (resp, "wind_speed_mph",   atoi(row[5])));
     ADD_OR_FAIL(json_resp_add_str (resp, "severe_keywords",  row[6] ? row[6] : ""));
     ADD_OR_FAIL(json_resp_add_i32 (resp, "poll_interval",    atoi(row[7])));
+    ADD_OR_FAIL(json_resp_add_i32 (resp, "clear_hold_min",   atoi(row[11])));
     ADD_OR_FAIL(json_resp_add_str (resp, "control_register", row[8] ? row[8] : "freq_tolerance"));
     if (row[9])
         ADD_OR_FAIL(json_resp_add_i32(resp, "severe_raw_value", atoi(row[9])));
@@ -91,7 +92,7 @@ static api_response_t handle_weather_config_set(const api_request_t *req, void *
     int rc = db_execute(ctx->db,
         "SELECT enabled, latitude, longitude, alert_zones, alert_types, "
         "wind_speed_mph, severe_keywords, poll_interval, "
-        "control_register, severe_raw_value, normal_raw_value "
+        "control_register, severe_raw_value, normal_raw_value, clear_hold_min "
         "FROM weather_config WHERE id = 1", NULL, &cur);
     if (rc != CUTILS_OK || !cur || cur->nrows == 0)
         return api_error(404, "weather config not found");
@@ -106,6 +107,7 @@ static api_response_t handle_weather_config_set(const api_request_t *req, void *
     double  longitude      = atof(row[2]);
     int32_t wind_speed_mph = atoi(row[5]);
     int32_t poll_interval  = atoi(row[7]);
+    int32_t clear_hold_min = atoi(row[11]);
     int32_t severe_raw     = row[9]  ? atoi(row[9])  : 0;
     int32_t normal_raw     = row[10] ? atoi(row[10]) : 0;
 
@@ -121,6 +123,7 @@ static api_response_t handle_weather_config_set(const api_request_t *req, void *
     CUTILS_UNUSED(json_req_get_f64    (body, "longitude",        &longitude,      -1e308, 1e308));
     CUTILS_UNUSED(json_req_get_i32    (body, "wind_speed_mph",   &wind_speed_mph, INT32_MIN, INT32_MAX));
     CUTILS_UNUSED(json_req_get_i32    (body, "poll_interval",    &poll_interval,  INT32_MIN, INT32_MAX));
+    CUTILS_UNUSED(json_req_get_i32    (body, "clear_hold_min",   &clear_hold_min, 0, 1440));
     CUTILS_UNUSED(json_req_get_i32    (body, "severe_raw_value", &severe_raw,     INT32_MIN, INT32_MAX));
     CUTILS_UNUSED(json_req_get_i32    (body, "normal_raw_value", &normal_raw,     INT32_MIN, INT32_MAX));
     CUTILS_UNUSED(json_req_get_str_opt(body, "alert_zones",      &zones_req));
@@ -133,7 +136,7 @@ static api_response_t handle_weather_config_set(const api_request_t *req, void *
     const char *skw    = skw_req    ? skw_req    : (row[6] ? row[6] : "");
     const char *creg   = creg_req   ? creg_req   : (row[8] ? row[8] : "freq_tolerance");
 
-    char en_s[4], lat_s[32], lon_s[32], ws_s[16], pi_s[16], srv_s[16], nrv_s[16];
+    char en_s[4], lat_s[32], lon_s[32], ws_s[16], pi_s[16], srv_s[16], nrv_s[16], ch_s[16];
     snprintf(en_s,  sizeof(en_s),  "%d",    enabled ? 1 : 0);
     snprintf(lat_s, sizeof(lat_s), "%.6f",  latitude);
     snprintf(lon_s, sizeof(lon_s), "%.6f",  longitude);
@@ -142,18 +145,21 @@ static api_response_t handle_weather_config_set(const api_request_t *req, void *
     snprintf(srv_s, sizeof(srv_s), "%d",    severe_raw);
     snprintf(nrv_s, sizeof(nrv_s), "%d",    normal_raw);
 
+    snprintf(ch_s,  sizeof(ch_s),  "%d",    clear_hold_min);
+
     const char *params[] = {
         en_s, lat_s, lon_s,
         zones, atypes,
         ws_s, skw, pi_s,
-        creg, srv_s, nrv_s,
+        creg, srv_s, nrv_s, ch_s,
         NULL
     };
     rc = db_execute_non_query(ctx->db,
         "UPDATE weather_config SET enabled=?, latitude=?, longitude=?, "
         "alert_zones=?, alert_types=?, wind_speed_mph=?, "
         "severe_keywords=?, poll_interval=?, "
-        "control_register=?, severe_raw_value=?, normal_raw_value=? WHERE id = 1",
+        "control_register=?, severe_raw_value=?, normal_raw_value=?, "
+        "clear_hold_min=? WHERE id = 1",
         params, NULL);
 
     if (rc != CUTILS_OK) return api_error(500, "failed to update weather config");
