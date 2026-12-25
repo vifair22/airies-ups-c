@@ -254,8 +254,13 @@ int main(int argc, char *argv[])
     /* route_ctx is built incrementally so monitor_on_poll can register the
      * SSE state-tick callback against a stable pointer BEFORE monitor_start.
      * Fields not yet available (weather) are filled in later — the state-emit
-     * callback only reads monitor/ups/sse/config/transfer_*, never weather. */
+     * callback only reads monitor/ups/sse/config/transfer_*, never weather.
+     * The database, config and guard are set unconditionally: the setup
+     * wizard runs with no UPS and its routes need them. */
     static route_ctx_t route_ctx;
+    route_ctx.db     = db;
+    route_ctx.config = cfg;
+    route_ctx.guard  = guard;
     static alert_ctx_t alert_ctx;
 
     if (ups) {
@@ -296,18 +301,13 @@ int main(int argc, char *argv[])
             shutdown = shutdown_create(db, ups, cfg, mon);
             alert_ctx.shutdown = shutdown;
 
-            /* Populate route_ctx with everything we have so far. weather is
-             * filled in below, after weather_create. State-emit only reads
-             * monitor/ups/sse/config/transfer_*, so partial init is safe. */
-            route_ctx = (route_ctx_t){
-                .monitor  = mon,
-                .ups      = ups,
-                .shutdown = shutdown,
-                .sse      = sse,
-                .db       = db,
-                .config   = cfg,
-                .guard    = guard,
-            };
+            /* weather is filled in below, after weather_create. State-emit
+             * only reads monitor/ups/sse/config/transfer_*, so partial init
+             * is safe. */
+            route_ctx.monitor  = mon;
+            route_ctx.ups      = ups;
+            route_ctx.shutdown = shutdown;
+            route_ctx.sse      = sse;
             api_refresh_thresholds(&route_ctx);
 
             monitor_on_poll(mon, on_monitor_poll, &alert_ctx);
