@@ -37,7 +37,7 @@ One daemon per UPS. Each Pi owns its UPS exclusively over a serial USB cable (Mo
 | Component | Source | Responsibility |
 |-----------|--------|----------------|
 | HTTP API | `src/api/` | libmicrohttpd; serves the embedded React bundle and the JSON API on TCP + unix socket |
-| Monitor thread | `src/monitor/` | Two loops: slow loop polls the full UPS state at the configured cadence (default 5 s) for everything except power-state events; fast loop polls status + transfer reason at 200 ms and owns sub-second power events (on-battery, output-off, bypass, fault, overload). HID drivers run slow-only. Snapshot/config/retention work runs on the slow loop. |
+| Monitor thread | `src/monitor/` | Two loops: slow loop polls the full UPS state at the configured cadence (default 5 s) for everything except power-state events; fast loop polls status + transfer reason at 200 ms and owns sub-second power events (on-battery, output-off, bypass, fault, overload). HID drivers have no fast loop, so the slow loop reports those events for them. Snapshot/config/retention work runs on the slow loop. |
 | Alert engine | `src/alerts/` | Hysteresis-based threshold checks on each monitor poll; fires events only on state transitions |
 | Shutdown orchestrator | `src/shutdown/` | Coordinates shutdown of dependent hosts when battery state warrants |
 | Weather + HE mode | `src/weather/` | Optional storm-aware toggling of UPS High Efficiency mode |
@@ -221,7 +221,7 @@ The monitor runs two loops with different responsibilities:
 2. Detects sub-second transitions on `ON_BATTERY`, `OUTPUT_OFF`, `BYPASS`, `FAULT`, `FAULT_STATE`, `OVERLOAD` and journals them immediately
 3. Records every register-2 transition to `xfer_history` (7-day retention) so brief mains glitches that resolve before the slow loop lands still leave a forensic trail
 
-HID drivers don't expose a separate fast read path — they run slow-loop-only. The 50 ms Modbus pacing wrapper (`src/ups/ups_modbus.{h,c}`) enforces a minimum gap between consecutive bus operations so the SMT management plane doesn't crash under combined slow + fast traffic.
+HID drivers don't expose a separate fast read path, so the slow loop reports power events for them at its own cadence: a transfer shorter than one poll can be missed. A Back-UPS running its own scheduled self-test reports discharging with AC still present, which is not reported as an outage. The 50 ms Modbus pacing wrapper (`src/ups/ups_modbus.{h,c}`) enforces a minimum gap between consecutive bus operations so the SMT management plane doesn't crash under combined slow + fast traffic.
 
 ---
 

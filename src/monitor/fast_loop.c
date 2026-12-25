@@ -1,4 +1,5 @@
 #include "monitor/fast_loop.h"
+#include "monitor/power_events.h"
 #include "monitor/xfer_ring.h"
 #include "ups/ups_format.h"
 
@@ -33,13 +34,6 @@ struct fast_loop {
     uint32_t         prev_status_fast;
     int              first_tick;
 };
-
-/* Subset of UPS_ST_* bits emitted by the fast loop. The slow loop
- * still passes data.status through as-is — this mask only governs
- * which transitions the fast loop fires events for. */
-#define FAST_OWNED_BITS (UPS_ST_ON_BATTERY | UPS_ST_OUTPUT_OFF | \
-                         UPS_ST_BYPASS     | UPS_ST_FAULT      | \
-                         UPS_ST_FAULT_STATE| UPS_ST_OVERLOAD)
 
 /* --- Time helpers --- */
 
@@ -96,86 +90,19 @@ static void persist_transition(fast_loop_t *fl, uint16_t reason, uint32_t status
 
 /* --- Event detection --- */
 
-/* Detect transitions in the fast-owned bit subset against
- * prev_status_fast and emit one event per changed bit. Reason is the
- * register-2 value just read at the same tick; passed through to
- * monitor_fire_event_with_reason which appends "(reason: ...)" when
- * the value is known and non-AcceptableInput. */
 static void emit_transitions(fast_loop_t *fl, uint32_t status, uint16_t reason)
 {
-    uint32_t changed = (fl->prev_status_fast ^ status) & FAST_OWNED_BITS;
-    if (!changed) return;
+    /* charge_pct/runtime_sec live in the dynamic register block, not the
+     * status block, so the on-battery message needs its own read. Zero-init
+     * guards against the read_dynamic battery-disconnect fixup reading
+     * uninitialized bat_system_error. */
+    ups_data_t data = {0};
+    const ups_data_t *dyn = NULL;
+    if (power_events_battery_edge(fl->prev_status_fast, status) &&
+        ups_read_dynamic(fl->ups, &data) == 0)
+        dyn = &data;
 
-    uint32_t set     = changed & status;
-    uint32_t cleared = changed & fl->prev_status_fast;
-
-    char msg[256];
-
-    /* Power events. Suppress the "On Battery" warning when UPS_ST_TEST is
-     * set in the same transition: a self-test legitimately switches the
-     * UPS to battery for a few seconds, and the slow loop already fires
-     * a dedicated "Self-Test Started" info event for that edge. Without
-     * this guard the user sees a misleading warning for every battery
-     * test. Edge case left unhandled: if mains fails during a self-test
-     * and ON_BATTERY remains set after UPS_ST_TEST clears, there's no
-     * new set-edge on ON_BATTERY so no warning fires — rare enough to
-     * accept; the slow loop's UPS_ST_MAINS_BAD/error reporting still
-     * surfaces it. */
-    if ((set & UPS_ST_ON_BATTERY) && !(status & UPS_ST_TEST)) {
-        /* charge_pct/runtime_sec live in the dynamic register block, not
-         * the status block — ups_read_status leaves them untouched, so
-         * read_dynamic is the correct call here. Zero-init guards against
-         * the read_dynamic battery-disconnect fixup reading uninitialized
-         * bat_system_error. */
-        ups_data_t data = {0};
-        if (ups_read_dynamic(fl->ups, &data) == 0) {
-            snprintf(msg, sizeof(msg),
-                     "UPS switched to battery (charge %.0f%%, runtime %um%us)",
-                     data.charge_pct, data.runtime_sec / 60,
-                     data.runtime_sec % 60);
-        } else {
-            snprintf(msg, sizeof(msg), "UPS switched to battery");
-        }
-        monitor_fire_event_with_reason(fl->mon, "warning", "power",
-                                       "On Battery", msg, reason);
-    }
-    if (cleared & UPS_ST_ON_BATTERY)
-        monitor_fire_event_with_reason(fl->mon, "info", "power",
-                                       "Utility Restored",
-                                       "UPS returned to utility power", reason);
-    if (set & UPS_ST_OUTPUT_OFF)
-        monitor_fire_event_with_reason(fl->mon, "error", "power", "Output Off",
-                                       "UPS output has been turned off", reason);
-    if (cleared & UPS_ST_OUTPUT_OFF)
-        monitor_fire_event_with_reason(fl->mon, "info", "power", "Output Restored",
-                                       "UPS output has been restored", reason);
-
-    /* Bypass — message varies by commanded vs fault-driven. We can't
-     * reach the COMMANDED bit from the fast loop without another read,
-     * so fall back to a neutral message; the slow loop's HE/error
-     * events provide context if a fault actually drove the bypass. */
-    if (set & UPS_ST_BYPASS)
-        monitor_fire_event_with_reason(fl->mon, "warning", "mode", "Bypass Entered",
-                                       "UPS transferred to bypass", reason);
-    if (cleared & UPS_ST_BYPASS)
-        monitor_fire_event_with_reason(fl->mon, "info", "mode", "Bypass Exited",
-                                       "UPS returned to normal operation from bypass",
-                                       reason);
-
-    /* Fault — coalesced (slow loop did the same). */
-    if (set & (UPS_ST_FAULT | UPS_ST_FAULT_STATE))
-        monitor_fire_event_with_reason(fl->mon, "error", "fault", "Fault Detected",
-                                       "UPS has entered a fault condition", reason);
-    if (cleared & (UPS_ST_FAULT | UPS_ST_FAULT_STATE))
-        monitor_fire_event_with_reason(fl->mon, "info", "fault", "Fault Cleared",
-                                       "UPS fault condition has been cleared", reason);
-
-    if (set & UPS_ST_OVERLOAD)
-        monitor_fire_event_with_reason(fl->mon, "error", "fault", "Overload",
-                                       "UPS output is overloaded", reason);
-    if (cleared & UPS_ST_OVERLOAD)
-        monitor_fire_event_with_reason(fl->mon, "info", "fault", "Overload Cleared",
-                                       "UPS overload condition has cleared", reason);
+    power_events_emit(fl->mon, fl->prev_status_fast, status, reason, dyn);
 }
 
 /* --- Thread body --- */
