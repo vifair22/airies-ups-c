@@ -1,4 +1,5 @@
 #include "weather/weather.h"
+#include "weather/weather_internal.h"
 #include "ups/ups.h"
 #include <cutils/log.h>
 #include <cutils/error.h>
@@ -23,26 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
-
-#include <ctype.h>
 
 #define NWS_BASE "https://api.weather.gov"
 #define NWS_UA   "(airies-ups-weather, vifair22@gmail.com)"
-
-/* Case-insensitive substring search (strcasestr is a GNU extension) */
-static const char *ci_strstr(const char *haystack, const char *needle)
-{
-    if (!needle[0]) return haystack;
-    for (; *haystack; haystack++) {
-        const char *h = haystack, *n = needle;
-        while (*h && *n && tolower((unsigned char)*h) == tolower((unsigned char)*n)) {
-            h++; n++;
-        }
-        if (!*n) return haystack;
-    }
-    return NULL;
-}
 
 /* --- curl response buffer --- */
 
@@ -102,52 +88,13 @@ static cJSON *nws_get(const char *url)
     return json;
 }
 
-/* --- Weather state --- */
-
-struct weather {
-    cutils_db_t *db;
-    monitor_t   *monitor;
-    ups_t       *ups;
-    pthread_t    thread;
-    volatile int running;
-
-    /* Config (loaded from DB) */
-    int     enabled;
-    double  latitude;
-    double  longitude;
-    char    alert_zones[256];
-    char    alert_types[1024];
-    int     wind_speed_mph;
-    char    severe_keywords[256];
-    int     poll_interval;
-
-    /* Generic parameter control */
-    char     control_register[64];  /* config register name to control */
-    uint16_t severe_raw_value;      /* value to write during severe weather */
-    uint16_t normal_raw_value;      /* fallback restore value */
-
-    /* Saved register state for restore */
-    uint16_t saved_value;           /* register value before we wrote severe */
-    int      has_saved;             /* true if we read and saved a value */
-
-    /* State */
-    int     severe;
-    char    reasons[512];
-    char    forecast_url[256];
-
-    /* Simulation (injected via API, consumed by next poll cycle) */
-    volatile int  sim_severe;       /* 1 = inject severe, -1 = force clear, 0 = normal */
-    int           sim_active;       /* 1 = current severe state originated from simulation */
-    char          sim_reasons[256];
-};
-
 static int load_config(weather_t *w)
 {
     CUTILS_AUTO_DBRES db_result_t *result = NULL;
     int rc = db_execute(w->db,
         "SELECT enabled, latitude, longitude, alert_zones, alert_types, "
         "wind_speed_mph, severe_keywords, poll_interval, "
-        "control_register, severe_raw_value, normal_raw_value "
+        "control_register, severe_raw_value, normal_raw_value, clear_hold_min "
         "FROM weather_config WHERE id = 1",
         NULL, &result);
 
@@ -171,118 +118,13 @@ static int load_config(weather_t *w)
              result->rows[0][8] ? result->rows[0][8] : "freq_tolerance");
     w->severe_raw_value = result->rows[0][9] ? (uint16_t)atoi(result->rows[0][9]) : 0;
     w->normal_raw_value = result->rows[0][10] ? (uint16_t)atoi(result->rows[0][10]) : 0;
+    w->clear_hold_min = atoi(result->rows[0][11]);
+    if (w->clear_hold_min < 0) w->clear_hold_min = 0;
 
     return 0;
 }
 
 /* --- NWS checks --- */
-
-static int check_alerts(weather_t *w, char *reasons, size_t reasons_sz)
-{
-    if (!w->alert_zones[0]) return 0;
-
-    char url[512];
-    snprintf(url, sizeof(url), "%s/alerts/active?zone=%s",
-             NWS_BASE, w->alert_zones);
-
-    cJSON *json = nws_get(url);
-    if (!json) return 0;
-
-    cJSON *features = cJSON_GetObjectItem(json, "features");
-    if (!features || !cJSON_IsArray(features)) {
-        cJSON_Delete(json);
-        return 0;
-    }
-
-    int severe = 0;
-    reasons[0] = '\0';
-    size_t rpos = 0;
-
-    int nfeatures = cJSON_GetArraySize(features);
-    for (int i = 0; i < nfeatures; i++) {
-        cJSON *f = cJSON_GetArrayItem(features, i);
-        cJSON *props = cJSON_GetObjectItem(f, "properties");
-        if (!props) continue;
-        cJSON *event = cJSON_GetObjectItem(props, "event");
-        if (!event || !cJSON_IsString(event)) continue;
-
-        if (strstr(w->alert_types, event->valuestring)) {
-            severe = 1;
-            if (rpos > 0 && rpos < reasons_sz - 2)
-                rpos += (size_t)snprintf(reasons + rpos, reasons_sz - rpos, "; ");
-            rpos += (size_t)snprintf(reasons + rpos, reasons_sz - rpos,
-                                     "%s", event->valuestring);
-        }
-    }
-
-    cJSON_Delete(json);
-    return severe;
-}
-
-static int check_forecast(weather_t *w, char *reasons, size_t reasons_sz,
-                          size_t rpos)
-{
-    if (!w->forecast_url[0]) return 0;
-
-    cJSON *json = nws_get(w->forecast_url);
-    if (!json) return 0;
-
-    cJSON *props = cJSON_GetObjectItem(json, "properties");
-    cJSON *periods = props ? cJSON_GetObjectItem(props, "periods") : NULL;
-    if (!periods || !cJSON_IsArray(periods)) {
-        cJSON_Delete(json);
-        return 0;
-    }
-
-    int severe = 0;
-    int max_wind = 0;
-
-    int nperiods = cJSON_GetArraySize(periods);
-    int check = nperiods > 3 ? 3 : nperiods;
-
-    for (int i = 0; i < check; i++) {
-        cJSON *period = cJSON_GetArrayItem(periods, i);
-
-        cJSON *wind = cJSON_GetObjectItem(period, "windSpeed");
-        if (wind && cJSON_IsString(wind)) {
-            const char *ws = wind->valuestring;
-            int speed = 0;
-            char *to = strstr(ws, " to ");
-            if (to) speed = atoi(to + 4);
-            else speed = atoi(ws);
-            if (speed > max_wind) max_wind = speed;
-        }
-
-        cJSON *forecast = cJSON_GetObjectItem(period, "shortForecast");
-        if (forecast && cJSON_IsString(forecast) && w->severe_keywords[0]) {
-            char kw_buf[256];
-            snprintf(kw_buf, sizeof(kw_buf), "%s", w->severe_keywords);
-            char *tok = strtok(kw_buf, ",");
-            while (tok) {
-                while (*tok == ' ') tok++;
-                if (ci_strstr(forecast->valuestring, tok)) {
-                    severe = 1;
-                    if (rpos > 0 && rpos < reasons_sz - 2)
-                        rpos += (size_t)snprintf(reasons + rpos, reasons_sz - rpos, "; ");
-                    rpos += (size_t)snprintf(reasons + rpos, reasons_sz - rpos,
-                                             "Forecast: %s", forecast->valuestring);
-                    break;
-                }
-                tok = strtok(NULL, ",");
-            }
-        }
-    }
-
-    if (max_wind >= w->wind_speed_mph) {
-        severe = 1;
-        if (rpos > 0 && rpos < reasons_sz - 2)
-            rpos += (size_t)snprintf(reasons + rpos, reasons_sz - rpos, "; ");
-        snprintf(reasons + rpos, reasons_sz - rpos, "Wind %dmph", max_wind);
-    }
-
-    cJSON_Delete(json);
-    return severe;
-}
 
 static void resolve_gridpoint(weather_t *w)
 {
@@ -290,7 +132,7 @@ static void resolve_gridpoint(weather_t *w)
     snprintf(url, sizeof(url), "%s/points/%.4f,%.4f",
              NWS_BASE, w->latitude, w->longitude);
 
-    cJSON *json = nws_get(url);
+    cJSON *json = w->fetch(url);
     if (!json) return;
 
     cJSON *props = cJSON_GetObjectItem(json, "properties");
@@ -300,6 +142,41 @@ static void resolve_gridpoint(weather_t *w)
                  "%s", forecast->valuestring);
 
     cJSON_Delete(json);
+}
+
+static weather_obs_t check_alerts(const weather_t *w, char *reasons, size_t reasons_sz)
+{
+    if (!w->alert_zones[0]) return WX_CLEAR;
+
+    char url[512];
+    snprintf(url, sizeof(url), "%s/alerts/active?zone=%s",
+             NWS_BASE, w->alert_zones);
+
+    cJSON *json = w->fetch(url);
+    weather_obs_t obs = weather_eval_alerts(json, w->alert_types,
+                                            reasons, reasons_sz);
+    cJSON_Delete(json);
+    return obs;
+}
+
+static weather_obs_t check_forecast(weather_t *w, char *reasons, size_t reasons_sz)
+{
+    if (w->latitude == 0.0 || w->longitude == 0.0) return WX_CLEAR;
+
+    /* Retried every poll: a lookup that failed at boot, before the network
+     * was up, would otherwise disable forecast checks until a restart. */
+    if (!w->forecast_url[0]) {
+        resolve_gridpoint(w);
+        if (!w->forecast_url[0]) return WX_UNKNOWN;
+        log_info("weather: NWS forecast endpoint resolved");
+    }
+
+    cJSON *json = w->fetch(w->forecast_url);
+    weather_obs_t obs = weather_eval_forecast(json, w->severe_keywords,
+                                              w->wind_speed_mph,
+                                              reasons, reasons_sz);
+    cJSON_Delete(json);
+    return obs;
 }
 
 /* --- Generic parameter control ---
@@ -352,6 +229,10 @@ static int read_and_save_param(weather_t *w)
 static void apply_severe(weather_t *w)
 {
     read_and_save_param(w);
+    /* Recorded before the write so a crash in between is still undone. */
+    if (weather_state_save(w->db, w->control_register,
+                           w->has_saved, w->saved_value) != CUTILS_OK)
+        log_warn("weather: could not record override: %s", cutils_get_error());
     write_param(w, w->severe_raw_value, "severe");
 }
 
@@ -372,77 +253,134 @@ static void apply_restore(weather_t *w)
     }
 }
 
-/* --- Thread --- */
+/* --- Poll --- */
+
+static int64_t monotonic_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec;
+}
+
+void weather_poll(weather_t *w, int64_t now)
+{
+    char reasons[512] = "";
+    int64_t hold_sec = (int64_t)w->clear_hold_min * 60;
+
+    weather_obs_t obs = check_alerts(w, reasons, sizeof(reasons));
+    obs = weather_combine(obs, check_forecast(w, reasons, sizeof(reasons)));
+    w->stale = (obs == WX_UNKNOWN);
+
+    /* Simulation override: injected via API. Ending a simulation skips the
+     * hold, since there was no weather to wait out. */
+    if (w->sim_severe == 1) {
+        obs = WX_SEVERE;
+        snprintf(reasons, sizeof(reasons), "[SIMULATED] %s", w->sim_reasons);
+        w->sim_severe = 0; /* one-shot: consumed */
+        w->sim_active = 1;
+    } else if (w->sim_severe == -1) {
+        obs = WX_CLEAR;
+        hold_sec = 0;
+        w->sim_severe = 0;
+        w->sim_active = 0;
+    } else if (w->sim_active && obs != WX_UNKNOWN) {
+        if (obs == WX_CLEAR) hold_sec = 0;
+        w->sim_active = 0;
+    }
+
+    int he_active = monitor_he_inhibit_active(w->monitor);
+    int ours = he_active &&
+               strcmp(monitor_he_inhibit_source(w->monitor), "weather") == 0;
+
+    /* The monitor drops the inhibit itself once the UPS is stably back in
+     * HE mode, which ends the override we had recorded. */
+    if (w->overriding && !ours) {
+        w->overriding = 0;
+        CUTILS_UNUSED(weather_state_clear(w->db));
+    }
+
+    int was_clearing = w->hold.clearing;
+    weather_action_t act = weather_hold_step(&w->hold, ours, obs, now, hold_sec);
+
+    /* An unreadable forecast leaves the last known assessment standing. */
+    if (obs != WX_UNKNOWN) {
+        w->severe = (obs == WX_SEVERE);
+        snprintf(w->reasons, sizeof(w->reasons), "%s",
+                 obs == WX_SEVERE ? reasons : "");
+    }
+
+    if (act == WX_ACT_APPLY && !he_active) {
+        log_warn("weather: severe conditions (%s), applying override to %s",
+                 reasons, w->control_register);
+        apply_severe(w);
+        w->overriding = 1;
+        monitor_he_inhibit_set(w->monitor, "weather");
+        monitor_fire_event(w->monitor, "warning", "weather",
+                           "Weather: Severe", reasons);
+    } else if (act == WX_ACT_RESTORE) {
+        log_info("weather: conditions cleared, restoring %s",
+                 w->control_register);
+        apply_restore(w);
+        w->overriding = 0;
+        CUTILS_UNUSED(weather_state_clear(w->db));
+        monitor_he_inhibit_clear(w->monitor);
+        monitor_fire_event(w->monitor, "info", "weather",
+                           "Weather: Clear",
+                           "Conditions cleared, parameter restored");
+    } else if (obs == WX_UNKNOWN) {
+        log_warn("weather: NWS data unavailable, %s",
+                 ours ? "keeping override in place" : "retrying next poll");
+    } else if (obs == WX_SEVERE) {
+        if (ours) log_info("weather: still severe (%s)", reasons);
+    } else if (!ours) {
+        log_info("weather: all clear");
+    } else if (!was_clearing) {
+        log_info("weather: conditions clear, holding override for %d min",
+                 w->clear_hold_min);
+    }
+
+    w->holding = w->overriding && !w->severe;
+}
 
 static void *weather_thread(void *arg)
 {
     weather_t *w = arg;
 
-    /* Resolve gridpoint once */
-    if (w->latitude != 0.0 && w->longitude != 0.0) {
-        resolve_gridpoint(w);
-        if (w->forecast_url[0])
-            log_info("weather: NWS forecast endpoint resolved");
-        else
-            log_warn("weather: failed to resolve NWS gridpoint, "
-                     "wind/forecast checks disabled");
-    }
-
     while (w->running) {
-        char reasons[512] = "";
-        int severe = 0;
-
-        severe |= check_alerts(w, reasons, sizeof(reasons));
-        severe |= check_forecast(w, reasons, sizeof(reasons), strlen(reasons));
-
-        /* Simulation override: injected via API */
-        if (w->sim_severe == 1) {
-            severe = 1;
-            snprintf(reasons, sizeof(reasons), "[SIMULATED] %s", w->sim_reasons);
-            w->sim_severe = 0; /* one-shot: consumed */
-            w->sim_active = 1;
-        } else if (w->sim_severe == -1) {
-            severe = 0;
-            reasons[0] = '\0';
-            w->sim_severe = 0;
-            w->sim_active = 0;
-        } else if (!severe) {
-            w->sim_active = 0; /* real NWS cleared it */
-        }
-
-        w->severe = severe;
-        snprintf(w->reasons, sizeof(w->reasons), "%s", reasons);
-
-        /* Parameter control logic */
-        int he_active = monitor_he_inhibit_active(w->monitor);
-        const char *he_source = monitor_he_inhibit_source(w->monitor);
-
-        if (severe && !he_active) {
-            log_warn("weather: severe conditions (%s), applying override to %s",
-                     reasons, w->control_register);
-            apply_severe(w);
-            monitor_he_inhibit_set(w->monitor, "weather");
-            monitor_fire_event(w->monitor, "warning", "weather",
-                               "Weather: Severe", reasons);
-        } else if (!severe && he_active && strcmp(he_source, "weather") == 0) {
-            log_info("weather: conditions cleared, restoring %s",
-                     w->control_register);
-            apply_restore(w);
-            monitor_he_inhibit_clear(w->monitor);
-            monitor_fire_event(w->monitor, "info", "weather",
-                               "Weather: Clear",
-                               "Conditions cleared, parameter restored");
-        } else if (severe && he_active && strcmp(he_source, "weather") == 0) {
-            log_info("weather: still severe (%s)", reasons);
-        } else if (!severe) {
-            log_info("weather: all clear");
-        }
+        weather_poll(w, monotonic_sec());
 
         for (int i = 0; i < w->poll_interval && w->running; i++)
             sleep(1);
     }
 
     return NULL;
+}
+
+/* Pick up an override left in place by the previous run. The hold starts
+ * over, because how long it has been clear is not known. */
+static void resume_override(weather_t *w)
+{
+    char reg[sizeof(w->control_register)] = "";
+    int has_saved = 0;
+    uint16_t saved = 0;
+
+    if (weather_state_load(w->db, reg, sizeof(reg), &has_saved, &saved) != 1)
+        return;
+
+    if (strcmp(reg, w->control_register) != 0) {
+        log_warn("weather: %s was left at its severe-weather value when the "
+                 "control register changed to %s; check it in UPS settings",
+                 reg, w->control_register);
+        CUTILS_UNUSED(weather_state_clear(w->db));
+        return;
+    }
+
+    w->has_saved   = has_saved;
+    w->saved_value = saved;
+    w->overriding  = 1;
+    w->holding     = 1;
+    monitor_he_inhibit_set(w->monitor, "weather");
+    log_info("weather: resuming override of %s from before restart", reg);
 }
 
 /* --- Public API --- */
@@ -455,6 +393,7 @@ weather_t *weather_create(cutils_db_t *db, monitor_t *monitor, ups_t *ups)
     w->db = db;
     w->monitor = monitor;
     w->ups = ups;
+    w->fetch = nws_get;
 
     if (load_config(w) != 0 || !w->enabled) {
         log_info("weather: disabled or not configured");
@@ -466,6 +405,7 @@ weather_t *weather_create(cutils_db_t *db, monitor_t *monitor, ups_t *ups)
              w->alert_zones, w->wind_speed_mph, w->poll_interval,
              w->control_register, w->severe_raw_value, w->normal_raw_value);
 
+    resume_override(w);
     return w;
 }
 
@@ -505,6 +445,8 @@ char *weather_status_json(weather_t *w)
 
     if (json_resp_add_bool(resp, "enabled",            true)               != CUTILS_OK ||
         json_resp_add_bool(resp, "severe",             w->severe != 0)     != CUTILS_OK ||
+        json_resp_add_bool(resp, "holding",            w->holding != 0)    != CUTILS_OK ||
+        json_resp_add_bool(resp, "stale",              w->stale != 0)      != CUTILS_OK ||
         json_resp_add_str (resp, "reasons",            w->reasons)         != CUTILS_OK ||
         json_resp_add_f64 (resp, "latitude",           w->latitude)        != CUTILS_OK ||
         json_resp_add_f64 (resp, "longitude",          w->longitude)       != CUTILS_OK ||
@@ -575,7 +517,7 @@ char *weather_report_json(weather_t *w)
         char url[512];
         snprintf(url, sizeof(url), "%s/alerts/active?zone=%s",
                  NWS_BASE, w->alert_zones);
-        cJSON *nws = nws_get(url);
+        cJSON *nws = w->fetch(url);
         if (nws) {
             cJSON *features = cJSON_GetObjectItem(nws, "features");
             if (features && cJSON_IsArray(features)) {
@@ -609,7 +551,7 @@ char *weather_report_json(weather_t *w)
 
     /* Fetch forecast periods. */
     if (w->forecast_url[0]) {
-        cJSON *nws = nws_get(w->forecast_url);
+        cJSON *nws = w->fetch(w->forecast_url);
         if (nws) {
             cJSON *props = cJSON_GetObjectItem(nws, "properties");
             cJSON *periods = props ? cJSON_GetObjectItem(props, "periods") : NULL;

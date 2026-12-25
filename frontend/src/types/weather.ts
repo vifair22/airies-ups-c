@@ -3,6 +3,8 @@
 export interface WeatherStatus {
   enabled: boolean
   severe?: boolean
+  holding?: boolean
+  stale?: boolean
   simulated?: boolean
   reasons?: string
   latitude?: number
@@ -22,6 +24,7 @@ export interface WeatherConfigData {
   wind_speed_mph: number
   severe_keywords: string
   poll_interval: number
+  clear_hold_min: number
   control_register: string
   severe_raw_value?: number
   normal_raw_value?: number

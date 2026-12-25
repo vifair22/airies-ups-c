@@ -423,15 +423,86 @@ static void test_battery_low_clears_on_recovery(void **state)
     alerts_check(&s, &d, &thresh, &acfg, capture_notify);
     assert_int_equal(s.bat_low, 1);
 
-    /* Charge starts rising — should clear */
+    /* Just over the threshold is still inside the deadband */
     reset_notifs();
-    d.charge_pct = 31.0;
+    d.charge_pct = 54.0;
     alerts_check(&s, &d, &thresh, &acfg, capture_notify);
-    int found = 0;
-    for (int i = 0; i < g_notifs.count; i++)
-        if (strstr(g_notifs.titles[i], "Battery Normal"))
-            found++;
-    assert_int_equal(found, 1);
+    assert_int_equal(g_notifs.count, 0);
+    assert_int_equal(s.bat_low, 1);
+
+    d.charge_pct = 55.0;
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    assert_int_equal(g_notifs.count, 1);
+    assert_string_equal(g_notifs.titles[0], "UPS Battery Normal");
+    assert_int_equal(s.bat_low, 0);
+}
+
+/* Recharging after a deep discharge: the reading plateaus, steps back and
+ * hovers at the threshold. One Low and one Normal, however long it takes. */
+static void test_battery_low_single_pair_across_recharge(void **state)
+{
+    (void)state;
+    alert_state_t s;
+    alerts_init(&s);
+    reset_notifs();
+
+    ups_data_t d = make_data();
+    alert_config_t acfg = make_config();
+    alert_thresholds_t thresh = make_thresholds();
+
+    static const double charge[] = {
+        28, 28, 32, 32, 31, 33, 33, 34, 33, 40, 46, 44, 46, 49, 49,
+        50, 49, 51, 49, 52, 55, 54, 55, 60, 100
+    };
+    for (size_t i = 0; i < sizeof(charge) / sizeof(charge[0]); i++) {
+        d.charge_pct = charge[i];
+        alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    }
+    assert_int_equal(g_notifs.count, 2);
+    assert_string_equal(g_notifs.titles[0], "UPS Battery Low");
+    assert_string_equal(g_notifs.titles[1], "UPS Battery Normal");
+}
+
+/* Losing mains again does not make a low battery normal. */
+static void test_battery_low_stays_latched_on_battery(void **state)
+{
+    (void)state;
+    alert_state_t s;
+    alerts_init(&s);
+    ups_data_t d = make_data();
+    alert_config_t acfg = make_config();
+    alert_thresholds_t thresh = make_thresholds();
+
+    d.charge_pct = 30.0;
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    assert_int_equal(s.bat_low, 1);
+
+    reset_notifs();
+    d.status = UPS_ST_ON_BATTERY;
+    d.charge_pct = 25.0;
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    assert_int_equal(g_notifs.count, 0);
+    assert_int_equal(s.bat_low, 1);
+}
+
+/* A threshold near 100 must still be clearable. */
+static void test_battery_low_clear_point_capped(void **state)
+{
+    (void)state;
+    alert_state_t s;
+    alerts_init(&s);
+    ups_data_t d = make_data();
+    alert_config_t acfg = make_config();
+    alert_thresholds_t thresh = make_thresholds();
+    acfg.battery_low_pct = 98;
+
+    d.charge_pct = 90.0;
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
+    assert_int_equal(s.bat_low, 1);
+    d.charge_pct = 100.0;
+    alerts_check(&s, &d, &thresh, &acfg, capture_notify);
     assert_int_equal(s.bat_low, 0);
 }
 
@@ -687,6 +758,9 @@ int main(void)
         cmocka_unit_test(test_battery_low_fires_when_not_charging),
         cmocka_unit_test(test_battery_low_suppressed_when_charging),
         cmocka_unit_test(test_battery_low_clears_on_recovery),
+        cmocka_unit_test(test_battery_low_single_pair_across_recharge),
+        cmocka_unit_test(test_battery_low_stays_latched_on_battery),
+        cmocka_unit_test(test_battery_low_clear_point_capped),
         /* error registers */
         cmocka_unit_test(test_general_error_transition),
         cmocka_unit_test(test_power_error_transition),

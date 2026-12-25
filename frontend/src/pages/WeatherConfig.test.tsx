@@ -32,7 +32,7 @@ const mockConfig: WeatherConfigData = {
   enabled: true, latitude: 35.0, longitude: -85.0,
   alert_zones: 'TNC155', alert_types: 'Tornado Warning\nSevere Thunderstorm Warning',
   wind_speed_mph: 50, severe_keywords: 'tornado,hail',
-  poll_interval: 300, control_register: 'ups_sensitivity',
+  poll_interval: 300, clear_hold_min: 60, control_register: 'ups_sensitivity',
 }
 
 const mockRegs: ConfigReg[] = [
@@ -68,7 +68,7 @@ describe('WeatherConfig — Status', () => {
     renderWithRouter(<WeatherConfig />)
 
     await waitFor(() => {
-      expect(screen.getByText('Monitoring — All Clear')).toBeInTheDocument()
+      expect(screen.getByText('All Clear')).toBeInTheDocument()
     })
   })
 
@@ -196,6 +196,35 @@ describe('WeatherConfig — Actions', () => {
     expect(screen.getByText('MATCHED')).toBeInTheDocument()
     expect(screen.getByText('Tonight')).toBeInTheDocument()
     expect(screen.getByText('Storms likely')).toBeInTheDocument()
+  })
+})
+
+describe('WeatherConfig hold and stale states', () => {
+  it('shows the override being held after the weather clears', async () => {
+    mockAll({ enabled: true, severe: false, holding: true })
+    renderWithRouter(<WeatherConfig />)
+    expect(await screen.findByText('Weather Clear, Override Held')).toBeInTheDocument()
+  })
+
+  it('does not claim all clear when NWS is unreachable', async () => {
+    mockAll({ enabled: true, severe: false, stale: true })
+    renderWithRouter(<WeatherConfig />)
+    expect(await screen.findByText('Weather Data Unavailable')).toBeInTheDocument()
+    expect(screen.queryByText(/All Clear/)).not.toBeInTheDocument()
+  })
+
+  it('warns that the override stays while NWS is unreachable', async () => {
+    mockAll({ ...severeStatus, stale: true })
+    renderWithRouter(<WeatherConfig />)
+    expect(await screen.findByText(/override stays in place/)).toBeInTheDocument()
+  })
+
+  it('accepts a clear hold of zero', async () => {
+    mockAll()
+    renderWithRouter(<WeatherConfig />)
+    const input = await screen.findByDisplayValue('60')
+    await userEvent.clear(input)
+    expect(input).toHaveValue(0)
   })
 })
 
