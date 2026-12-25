@@ -196,7 +196,7 @@ State-transition alerts only — the engine fires once per state edge, never spa
 | Battery replace required | UPS status flag | warning |
 | Input voltage high / low | `transfer_high/low` from UPS registers, with `voltage_warn_offset` deadband | warning |
 | Load high | `load_high_pct` from app config | warning |
-| Battery low | `battery_low_pct` from app config | critical |
+| Battery low | Charge below `battery_low_pct` (app config) while online and not charging. Clears once charge is 5 points above the threshold. | warning |
 | Error register transitions | UPS general / power / battery error registers | warning |
 
 Notifications route through the configured channel (currently Pushover; in-app event log always populated). On daemon startup the alert state is seeded from the most recent persisted snapshot so previously-active conditions don't re-fire.
