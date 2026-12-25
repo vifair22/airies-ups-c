@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Charge must recover this far above battery_low_pct to clear the alert. */
+#define BATTERY_LOW_DEADBAND_PCT 5
+
 void alerts_init(alert_state_t *state)
 {
     memset(state, 0, sizeof(*state));
@@ -157,25 +160,27 @@ uint32_t alerts_check(alert_state_t *state,
                               body, notify);
     }
 
-    /* Battery low (gated: online + charge not rising) */
+    /* Battery low. Raised only while online and not charging, because a
+     * battery draining during an outage is already covered by "On Battery".
+     * Once raised it latches until the charge is clearly back above the
+     * threshold: the charge reading plateaus and steps backwards while
+     * charging, so clearing on any rise re-raised it for the whole
+     * recharge. */
     {
         int is_online = (data->status & UPS_ST_ONLINE) != 0;
-        int charge_below = data->charge_pct < acfg->battery_low_pct;
         int charge_not_rising = (state->prev_charge >= 0.0) &&
                                 (data->charge_pct <= state->prev_charge);
 
-        int is_bat_low = charge_below && is_online && charge_not_rising;
-        int was_bat_low = state->bat_low;
-        int recovered = was_bat_low &&
-                        (!charge_below || !is_online ||
-                         data->charge_pct > state->prev_charge);
+        int clear_pct = acfg->battery_low_pct + BATTERY_LOW_DEADBAND_PCT;
+        if (clear_pct > 100) clear_pct = 100;
 
-        if (is_bat_low && !was_bat_low) {
+        if (!state->bat_low && is_online && charge_not_rising &&
+            data->charge_pct < acfg->battery_low_pct) {
             snprintf(body, sizeof(body), "Battery: %.0f%% (threshold: %d%%)",
                      data->charge_pct, acfg->battery_low_pct);
             notify("warning", "power", "UPS Battery Low", body);
             state->bat_low = 1;
-        } else if (recovered) {
+        } else if (state->bat_low && data->charge_pct >= clear_pct) {
             snprintf(body, sizeof(body), "Battery: %.0f%%", data->charge_pct);
             notify("info", "power", "UPS Battery Normal", body);
             state->bat_low = 0;

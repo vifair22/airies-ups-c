@@ -29,9 +29,8 @@
  *
  * Driver requirements: needs read_transfer_reason (cheap single-reg
  * read of register 2). HID drivers don't expose this and the fast
- * loop is silently skipped for them — those drivers stay slow-loop
- * only, which is acceptable since HID firmware doesn't latch a
- * transfer cause register anyway.
+ * loop is silently skipped for them. The slow loop emits the same
+ * events for those drivers, at its own cadence and with no cause.
  *
  * Lifecycle: owned by the monitor. monitor_start spawns the fast
  * loop after the slow thread; monitor_stop joins it before the slow
